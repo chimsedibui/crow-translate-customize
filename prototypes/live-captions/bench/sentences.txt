@@ -1,0 +1,8 @@
+Hey, thanks for jumping on the call, I know everybody is super busy this week.
+So basically what we're trying to figure out is how to ship the new onboarding flow before the end of the month.
+I talked to the design team yesterday and they said the mockups should be ready by Thursday.
+Honestly I think we should cut the second feature, because it's going to take twice as long as we expected.
+Can you share your screen real quick, I want to see what the dashboard looks like on your side.
+Yeah no worries, give me a second, let me find the right window.
+Okay, so as you can see the numbers dropped a little bit after the last release, but nothing crazy.
+Alright, let's wrap up here, I'll send out the notes and we can pick this up again on Monday.

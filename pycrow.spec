@@ -1,14 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 datas = collect_data_files("py_crow_tool")
+# Local captions: faster-whisper ships the Silero voice-detector ONNX model as package data, and
+# CTranslate2 ships its DLLs inside its package. They are imported only when that engine starts,
+# so PyInstaller's import scan needs to be told to include them. The CUDA libraries and the
+# Whisper model are deliberately NOT bundled: the app downloads them once, on demand.
+datas += collect_data_files("faster_whisper")
+binaries = collect_dynamic_libs("ctranslate2")
 
 a = Analysis(
     ["src/py_crow_tool/app.py"],
     pathex=["src"],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
-    hiddenimports=["PySide6.QtMultimedia"],
+    hiddenimports=["PySide6.QtMultimedia", "py_crow_tool.services.captions_whisper"],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],

@@ -21,6 +21,9 @@ ApplicationWindow {
     palette.highlightedText: Theme.accentInk
     property bool restoring: false
     property string notice: ""
+    // Closing the window sends the app to the tray, where nobody can read captions but
+    // Google would keep billing for the open stream. Captions end with the window.
+    onVisibleChanged: if (!visible && captionsModel.running) captionsModel.stop()
     function languageName(code) {
         for (let item of translationModel.languages) if (item.code === code) return item.name
         return code
@@ -41,8 +44,21 @@ ApplicationWindow {
     function schedule() { if (settingsModel.autoTranslate && !restoring) autoTimer.restart() }
     Timer { id: noticeTimer; interval: 2200; onTriggered: root.notice = "" }
     Timer { id: autoTimer; interval: 600; onTriggered: translationModel.translate() }
-    Shortcut { sequence: "Ctrl+Return"; onActivated: modeTabs.currentIndex === 1 ? refineModel.refine() : translationModel.translate() }
-    Shortcut { sequence: "Ctrl+L"; onActivated: modeTabs.currentIndex === 1 ? refinePage.focusEditor() : sourceEditor.forceActiveFocus() }
+    // Keeps the window above other apps while captions are being read next to a call.
+    // Flags are edited rather than replaced so the window keeps its other hints.
+    property bool pinned: false
+    function setPinned(value) {
+        pinned = value
+        flags = value ? (flags | Qt.WindowStaysOnTopHint) : (flags & ~Qt.WindowStaysOnTopHint)
+    }
+    Shortcut {
+        sequence: "Ctrl+Return"
+        onActivated: modeTabs.currentIndex === 2 ? captionsModel.toggle()
+            : modeTabs.currentIndex === 1 ? refineModel.refine() : translationModel.translate()
+    }
+    Shortcut { sequence: "Ctrl+L"; enabled: modeTabs.currentIndex < 2; onActivated: modeTabs.currentIndex === 1 ? refinePage.focusEditor() : sourceEditor.forceActiveFocus() }
+    // Starting captions from the hotkey, or from anywhere, brings the page that shows them.
+    Connections { target: captionsModel; function onRunningChanged() { if (captionsModel.running) modeTabs.currentIndex = 2 } }
     Connections {
         target: translationModel
         function onSourceTextChanged() { root.schedule() }
@@ -123,8 +139,10 @@ ApplicationWindow {
                 background: Item {}
                 TabButton { text: "Translate"; width: implicitWidth }
                 TabButton { text: "Refine"; width: implicitWidth; objectName: "refineTab" }
+                TabButton { text: "Captions"; width: implicitWidth; objectName: "captionsTab" }
             }
-            ActionButton { text: "History"; symbol: "history"; onClicked: modeTabs.currentIndex === 1 ? refinePage.openHistory() : historyDrawer.open() }
+            // Captions are a live stream, not a saved result, so that tab has no history.
+            ActionButton { visible: modeTabs.currentIndex < 2; text: "History"; symbol: "history"; onClicked: modeTabs.currentIndex === 1 ? refinePage.openHistory() : historyDrawer.open() }
             // Flips to the scheme not currently on screen and pins it; "Follow system"
             // is in Settings for going back. Saved straight away -- there is no dialog
             // here to press Save in.
@@ -418,6 +436,7 @@ ApplicationWindow {
                 }
             }
             RefinePage { id: refinePage; objectName: "refinePage" }
+            CaptionsPage { id: captionsPage; objectName: "captionsPage"; pinned: root.pinned; onPinToggled: pinned => root.setPinned(pinned) }
         }
     }
     Drawer {

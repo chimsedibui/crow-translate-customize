@@ -1,0 +1,55 @@
+{
+  "first_word_lag_s": {
+    "median": 0.3792187499993309,
+    "max": 0.43800000000192085,
+    "missing": 0
+  },
+  "lag_after_sentence_end_s": {
+    "median": -0.0921562499963624,
+    "max": 0.012812500004016236,
+    "missing": 0
+  },
+  "per_sentence_first_s": [
+    0.43800000000192085,
+    0.37581249999866095,
+    0.3423750000026775,
+    0.3826250000000009,
+    0.2554375000013387,
+    0.4053124999986615,
+    0.3028125000026769,
+    0.4013750000045988
+  ],
+  "per_sentence_end_s": [
+    0.012812500004016236,
+    -0.12962499999598442,
+    -0.2453750000013386,
+    -0.2475625000000008,
+    -0.08268749999598413,
+    -0.05918749999540296,
+    -0.10162499999674068,
+    0.005375000004015362
+  ],
+  "rewritten_words_per_100": 9.027777777777777,
+  "wer": 0.027777777777777776,
+  "finals": 6,
+  "partials": 146,
+  "reference_words": 144,
+  "final_text": "hey thanks for jumping on the call i know everybody is super busy this week so basically what we're trying to figure out is how to ship the new onboarding flow before the end of the month i talked to the design team yesterday and they said the mock ups should be ready by thursday honestly i think we should cut the second feature because it's going to take twice as long as we expected can you share your screen real quick i want to see what the dashboard looks like on your side yeah no worries give me a second let me find the right window okay so as you can see the numbers dropped a little bit after the last release but nothing crazy all right let's wrap up here i'll send out the notes and we can pick this up again on monday",
+  "engine": "google",
+  "args": {
+    "engine": "google",
+    "label": "",
+    "tts_rate": 4,
+    "gap_ms": 700,
+    "noise": 0.0,
+    "lead": 2.0,
+    "tail": 4.0,
+    "language": "en-US",
+    "google_model": "latest_long",
+    "model": "large-v3-turbo",
+    "compute_type": "int8_float16",
+    "step": 0.6,
+    "endpoint_ms": 500
+  },
+  "load_s": 0.5194222999998601
+}

@@ -14,6 +14,14 @@ dependencies = [
   "platformdirs>=4.2,<5",
   "tomli-w>=1.0,<2",
   "Pillow>=10.3,<12",
+  # Live captions. All three are imported only when captions start, so they cost nothing
+  # at startup; PyAudioWPatch is the WASAPI-loopback fork of PyAudio (Windows only).
+  "numpy>=1.26",
+  "google-cloud-speech>=2.26,<3",
+  "PyAudioWPatch>=0.2.12; sys_platform == 'win32'",
+  # Local captions (Whisper on the GPU). Imported only when that engine starts; the CUDA
+  # libraries and the model are downloaded by the app on demand, not installed from here.
+  "faster-whisper>=1.1,<2",
 ]
 
 [project.optional-dependencies]

@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from dataclasses import asdict
 
-from PySide6.QtCore import Property, QObject, Signal, Slot, Qt, QKeyCombination
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot, Qt, QKeyCombination
 from PySide6.QtGui import QKeySequence
 
 from py_crow_tool.bootstrap import build_providers
 from py_crow_tool.config import AppSettings, SettingsStore
+from py_crow_tool.core.captions import CaptionComposer
 from py_crow_tool.core.languages import LANGUAGES
 from py_crow_tool.core.models import TranslationException, TranslationRequest
 from py_crow_tool.core.refine_models import DEFAULT_REFINE_TONE, REFINE_TONES, RefineRequest
 from py_crow_tool.providers.google_tts import VOICE_TYPES
 from py_crow_tool.providers.manager import ProviderManager
 from py_crow_tool.services.async_runner import AsyncLoopRunner
+from py_crow_tool.services.captions import LANGUAGES as CAPTION_LANGUAGES
+from py_crow_tool.services.captions import ENGINES as CAPTION_ENGINES
+from py_crow_tool.services.captions import SOURCES as CAPTION_SOURCES
+from py_crow_tool.services.whisper_runtime import DownloadCancelled, RuntimeDownloadError
 from py_crow_tool.services.history import HistoryStore
 from py_crow_tool.services.refine import RefineService
 from py_crow_tool.services.refine_history import RefineHistoryStore
@@ -516,6 +523,496 @@ class RefineViewModel(QObject):
         self.statusChanged.emit()
 
 
+class CaptionsViewModel(QObject):
+    """The Captions tab: live English captions for what this PC plays or hears, with a
+    translated line under each. Captioning is a session -- start, listen, stop -- and every
+    callback from the worker thread carries the session it belongs to, so a late message
+    from a session the user already stopped can never repaint the screen."""
+
+    runningChanged = Signal()
+    listeningChanged = Signal()
+    statusChanged = Signal()
+    errorChanged = Signal()
+    linesChanged = Signal()
+    settingsChanged = Signal()
+    noteChanged = Signal()
+    # Anything about whether an engine can start: which one is chosen, the local download.
+    engineChanged = Signal()
+    _event = Signal(object, int)
+    _failed = Signal(str, int)
+    _listeningNow = Signal(int)
+    _statusNow = Signal(str, int)
+    _stopped = Signal(int)
+    _translated = Signal(str, str)
+    _translationFailed = Signal(str)
+    _downloadProgress = Signal(float, str)
+    _downloadDone = Signal(str, bool)
+
+    # How many finished lines the window keeps on screen; the full transcript is kept anyway.
+    VISIBLE_LINES = 60
+    LIVE_TRANSLATION_INTERVAL = 1.0
+    TRANSLATION_RETRY_DELAY = 10.0
+    # Google bills for every minute a stream is open, speech or not, so a session nobody is
+    # using -- a call that ended, a video left paused -- must not run on forever.
+    IDLE_STOP_SECONDS = 600.0
+    IDLE_CHECK_MS = 30_000
+
+    def __init__(
+        self,
+        service,
+        manager: ProviderManager,
+        settings: AppSettings,
+        settings_store: SettingsStore,
+        loop_runner: AsyncLoopRunner,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._service = service
+        self._manager = manager
+        self._settings = settings
+        self._settings_store = settings_store
+        self._loop_runner = loop_runner
+        self._composer = CaptionComposer()
+        self._session = 0
+        self._running = False
+        self._listening = False
+        self._error = ""
+        self._note = ""
+        self._status = self._idle_status()
+        self._inflight: set[str] = set()
+        self._last_live_translation = 0.0
+        self._translation_paused_until = 0.0
+        self._last_activity = time.monotonic()
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(self.IDLE_CHECK_MS)
+        self._idle_timer.timeout.connect(self._check_idle)
+        # The local engine's one-time download of the GPU libraries and the model.
+        self._gpu_present = service.runtime.gpu_present()
+        self._downloading = False
+        self._download_fraction = 0.0
+        self._download_message = ""
+        self._download_error = ""
+        self._download_cancel: threading.Event | None = None
+        self._last_progress_emit = 0.0
+        self._event.connect(self._apply_event)
+        self._failed.connect(self._apply_failure)
+        self._listeningNow.connect(self._apply_listening)
+        self._statusNow.connect(self._apply_status)
+        self._stopped.connect(self._apply_stopped)
+        self._translated.connect(self._apply_translation)
+        self._translationFailed.connect(self._apply_translation_failure)
+        self._downloadProgress.connect(self._apply_download_progress)
+        self._downloadDone.connect(self._apply_download_done)
+
+    # ---- state -------------------------------------------------------------------------
+
+    def _idle_status(self) -> str:
+        return self._service.engine_problem(self._settings.captions_engine) or "Start captions to read what you hear"
+
+    @Property(bool, notify=runningChanged)
+    def running(self): return self._running
+
+    @Property(bool, notify=listeningChanged)
+    def connecting(self): return self._running and not self._listening
+
+    @Property(str, notify=statusChanged)
+    def status(self): return self._status
+
+    @Property(str, notify=errorChanged)
+    def error(self): return self._error
+
+    @Property(str, notify=noteChanged)
+    def note(self): return self._note
+
+    @Property("QVariantList", notify=linesChanged)
+    def doneLines(self):
+        return [line.as_dict() for line in self._composer.done_lines(self.VISIBLE_LINES)]
+
+    @Property("QVariantList", notify=linesChanged)
+    def liveLines(self):
+        return [line.as_dict() for line in self._composer.live_lines()]
+
+    @Property(bool, notify=linesChanged)
+    def hasLines(self):
+        return bool(self._composer.done_lines(1) or self._composer.live_lines())
+
+    @Property("QVariantList", constant=True)
+    def sources(self):
+        return [{"code": code, "name": name} for code, name in CAPTION_SOURCES]
+
+    @Property("QVariantList", constant=True)
+    def languages(self):
+        return [{"code": code, "name": name} for code, name in CAPTION_LANGUAGES]
+
+    @Property(bool, notify=settingsChanged)
+    def configured(self): return self._service.configured
+
+    @Property("QVariantList", constant=True)
+    def engines(self):
+        return [{"code": code, "name": name} for code, name in CAPTION_ENGINES]
+
+    @Property(str, notify=engineChanged)
+    def engineProblem(self):
+        return self._service.engine_problem(self._settings.captions_engine)
+
+    @Property(bool, notify=engineChanged)
+    def canStart(self):
+        return self._running or not self._service.engine_problem(self._settings.captions_engine)
+
+    @Property(str, notify=engineChanged)
+    def privacyNote(self):
+        if self._settings.captions_engine == "whisper":
+            note = "speech is processed on this PC"
+            return note + (", the translated line sends text to Google" if self._settings.captions_show_translation else "")
+        return "audio goes to Google while captions are on"
+
+    # ---- the local engine's one-time download ------------------------------------------
+
+    @Property(str, notify=engineChanged)
+    def localState(self):
+        """"unsupported" (no NVIDIA card), "missing", "downloading" or "ready"."""
+        if not self._gpu_present:
+            return "unsupported"
+        if self._downloading:
+            return "downloading"
+        return "ready" if self._service.runtime.ready() else "missing"
+
+    @Property(float, notify=engineChanged)
+    def downloadProgress(self): return self._download_fraction
+
+    @Property(str, notify=engineChanged)
+    def downloadMessage(self): return self._download_message
+
+    @Property(str, notify=engineChanged)
+    def downloadError(self): return self._download_error
+
+    @Slot()
+    def downloadLocal(self):
+        """Fetch the GPU libraries and speech model. Only ever started by the user's click."""
+        if self._downloading or not self._gpu_present or self._service.runtime.ready():
+            return
+        cancel = threading.Event()
+        self._download_cancel = cancel
+        self._downloading = True
+        self._download_fraction = 0.0
+        self._download_message = "Starting…"
+        self._download_error = ""
+        self.engineChanged.emit()
+        runtime = self._service.runtime
+
+        def progress(fraction: float, message: str) -> None:
+            now = time.monotonic()
+            if fraction >= 1.0 or now - self._last_progress_emit >= 0.25:
+                self._last_progress_emit = now
+                self._downloadProgress.emit(fraction, message)
+
+        def work() -> None:
+            try:
+                runtime.download(progress, cancel)
+            except DownloadCancelled:
+                self._downloadDone.emit("", True)
+            except RuntimeDownloadError as error:
+                self._downloadDone.emit(str(error), False)
+            except Exception as error:  # noqa: BLE001 - never leave the page stuck on "downloading"
+                self._downloadDone.emit(f"The download failed: {error}", False)
+            else:
+                self._downloadDone.emit("", False)
+
+        threading.Thread(target=work, daemon=True, name="py-crow-captions-download").start()
+
+    @Slot()
+    def cancelDownload(self):
+        if self._download_cancel is not None:
+            self._download_cancel.set()
+
+    @Slot()
+    def removeLocal(self):
+        """Delete the downloaded libraries and model (about 3 GB)."""
+        if self._downloading:
+            return
+        self.stop()
+        self._service.stop(wait=True)  # Windows will not delete files the engine still has loaded
+        try:
+            self._service.runtime.remove()
+        except RuntimeDownloadError as error:
+            self._download_error = str(error)
+        else:
+            self._download_error = ""
+        self.engineChanged.emit()
+        if not self._running:
+            self._set_status(self._idle_status())
+
+    @Slot(float, str)
+    def _apply_download_progress(self, fraction, message):
+        if not self._downloading:
+            return
+        self._download_fraction = fraction
+        self._download_message = message
+        self.engineChanged.emit()
+
+    @Slot(str, bool)
+    def _apply_download_done(self, error, cancelled):
+        self._downloading = False
+        self._download_cancel = None
+        self._download_fraction = 0.0
+        self._download_message = ""
+        self._download_error = error
+        self.engineChanged.emit()
+        if not self._running:
+            self._set_status(self._idle_status())
+
+    def _set_status(self, value):
+        if value != self._status:
+            self._status = value
+            self.statusChanged.emit()
+
+    def _set_running(self, value):
+        if value != self._running:
+            self._running = value
+            self._last_activity = time.monotonic()
+            if value:
+                self._idle_timer.start()
+            else:
+                self._idle_timer.stop()
+            self.runningChanged.emit()
+            self.listeningChanged.emit()
+
+    def _check_idle(self):
+        if self._running and time.monotonic() - self._last_activity >= self.IDLE_STOP_SECONDS:
+            self.stop()
+            self._set_status(f"Stopped after {int(self.IDLE_STOP_SECONDS // 60)} minutes of silence")
+
+    def _save_settings(self):
+        self._loop_runner.submit(asyncio.to_thread(self._settings_store.save, self._settings))
+
+    # ---- settings the page edits -------------------------------------------------------
+
+    @Property(str, notify=settingsChanged)
+    def source(self): return self._settings.captions_source
+
+    @source.setter
+    def source(self, value):
+        if value in {code for code, _ in CAPTION_SOURCES} and value != self._settings.captions_source:
+            self._settings.captions_source = value
+            self._save_settings()
+            self.settingsChanged.emit()
+            self._restart_if_running()
+
+    @Property(str, notify=settingsChanged)
+    def engine(self): return self._settings.captions_engine
+
+    @engine.setter
+    def engine(self, value):
+        if value in {code for code, _ in CAPTION_ENGINES} and value != self._settings.captions_engine:
+            self._settings.captions_engine = value
+            self._save_settings()
+            self.settingsChanged.emit()
+            self.engineChanged.emit()
+            if self._running:
+                self._restart_if_running()
+            else:
+                self._set_status(self._idle_status())
+
+    @Property(str, notify=settingsChanged)
+    def language(self): return self._settings.captions_language
+
+    @language.setter
+    def language(self, value):
+        if value in {code for code, _ in CAPTION_LANGUAGES} and value != self._settings.captions_language:
+            self._settings.captions_language = value
+            self._save_settings()
+            self.settingsChanged.emit()
+            self._restart_if_running()
+
+    @Property(bool, notify=settingsChanged)
+    def showTranslation(self): return self._settings.captions_show_translation
+
+    @showTranslation.setter
+    def showTranslation(self, value):
+        if bool(value) != self._settings.captions_show_translation:
+            self._settings.captions_show_translation = bool(value)
+            self._save_settings()
+            self.settingsChanged.emit()
+            self.engineChanged.emit()  # the privacy note mentions the translated line
+            self._set_note("")
+            self._schedule_translation()
+
+    def _restart_if_running(self):
+        if self._running:
+            self.stop()
+            self.start()
+
+    # ---- running -----------------------------------------------------------------------
+
+    @Slot()
+    def start(self):
+        if self._running:
+            return
+        self._session += 1
+        session = self._session
+        self._composer.clear()
+        self._inflight.clear()
+        self.linesChanged.emit()
+        self.reportError("")
+        self._set_note("")
+        self._listening = False
+        self._set_running(True)
+        self._set_status("Connecting…")
+        self._service.start(
+            self._settings.captions_source,
+            self._settings.captions_language,
+            engine=self._settings.captions_engine,
+            on_event=lambda event: self._event.emit(event, session),
+            on_error=lambda message: self._failed.emit(message, session),
+            on_listening=lambda: self._listeningNow.emit(session),
+            on_stopped=lambda: self._stopped.emit(session),
+            on_status=lambda text: self._statusNow.emit(text, session),
+        )
+
+    @Slot()
+    def stop(self):
+        if not self._running:
+            return
+        self._session += 1  # anything still in flight from this session is now stale
+        self._service.stop()
+        self._set_running(False)
+        self._set_status("Stopped")
+
+    @Slot()
+    def toggle(self):
+        self.stop() if self._running else self.start()
+
+    def shutdown(self):
+        self._session += 1
+        self._service.stop(wait=True)
+
+    @Slot()
+    def clear(self):
+        self._composer.clear()
+        self.linesChanged.emit()
+
+    @Slot()
+    def copyTranscript(self):
+        from PySide6.QtGui import QGuiApplication
+
+        text = self._composer.transcript()
+        if text:
+            QGuiApplication.clipboard().setText(text)
+
+    @Slot(str)
+    def reportError(self, message):
+        if message != self._error:
+            self._error = message
+            self.errorChanged.emit()
+
+    @Slot()
+    def applySettings(self):
+        self.settingsChanged.emit()
+        self.engineChanged.emit()
+        if not self._running:
+            self._set_status(self._idle_status())
+
+    @Slot(str, int)
+    def _apply_status(self, text, session):
+        # Progress words from the engine ("Loading the speech model…"); once audio is flowing
+        # the "Listening to…" line owns the status.
+        if session == self._session and self._running and not self._listening:
+            self._set_status(text)
+
+    @Slot(object, int)
+    def _apply_event(self, event, session):
+        if session != self._session or not self._running:
+            return
+        if not self._listening:
+            self._apply_listening(session)
+        self._last_activity = time.monotonic()
+        self._composer.apply(event)
+        self.linesChanged.emit()
+        self._schedule_translation()
+
+    @Slot(int)
+    def _apply_listening(self, session):
+        if session != self._session or not self._running or self._listening:
+            return
+        self._listening = True
+        self.listeningChanged.emit()
+        names = dict(CAPTION_SOURCES)
+        self._set_status("Listening to " + names.get(self._settings.captions_source, "audio").lower())
+
+    @Slot(str, int)
+    def _apply_failure(self, message, session):
+        if session != self._session:
+            return
+        self._session += 1
+        self.reportError(message)
+        self._set_running(False)
+        self._set_status("Captions stopped")
+
+    @Slot(int)
+    def _apply_stopped(self, session):
+        if session != self._session or not self._running:
+            return
+        self._set_running(False)
+        self._set_status("Stopped")
+
+    # ---- translated line ---------------------------------------------------------------
+
+    def _set_note(self, value):
+        if value != self._note:
+            self._note = value
+            self.noteChanged.emit()
+
+    def _schedule_translation(self):
+        """Translate what has not been translated yet, one request at a time."""
+        if not self._settings.captions_show_translation or self._inflight:
+            return
+        now = time.monotonic()
+        if now < self._translation_paused_until:
+            return
+        due = now - self._last_live_translation >= self.LIVE_TRANSLATION_INTERVAL
+        texts = self._composer.untranslated(include_current=due)
+        if not texts:
+            return
+        text = texts[0]
+        # Only the line still being spoken is throttled; finished lines go out at once.
+        live = self._composer.live_lines()
+        if live and not live[-1].done and text == live[-1].text:
+            self._last_live_translation = now
+        self._inflight.add(text)
+        request = TranslationRequest(text, self._settings.captions_target, "en")
+        try:
+            future = self._loop_runner.submit(self._manager.translate(request))
+        except Exception as error:  # noqa: BLE001
+            self._inflight.discard(text)
+            self._translationFailed.emit(str(error))
+            return
+        future.add_done_callback(lambda done, text=text: self._translation_done(done, text))
+
+    def _translation_done(self, future, text):
+        try:
+            result = future.result()
+        except Exception as error:  # noqa: BLE001
+            self._inflight.discard(text)
+            self._translationFailed.emit(str(error))
+        else:
+            self._translated.emit(text, result.translated_text)
+
+    @Slot(str, str)
+    def _apply_translation(self, text, translation):
+        self._inflight.discard(text)
+        self._composer.set_translation(text, translation)
+        self._set_note("")
+        self.linesChanged.emit()
+        self._schedule_translation()
+
+    @Slot(str)
+    def _apply_translation_failure(self, message):
+        # Captions matter more than the translated line: keep going, say what is wrong, and
+        # try again shortly instead of hammering a service that just refused.
+        self._translation_paused_until = time.monotonic() + self.TRANSLATION_RETRY_DELAY
+        self._set_note(f"Translated line paused: {message}")
+
+
 THEMES = ("system", "light", "dark")
 
 
@@ -581,6 +1078,7 @@ class SettingsViewModel(QObject):
         candidates = {
             "quick-translate": self.settings.quick_translate_hotkey,
             "screenshot": self.settings.screenshot_hotkey,
+            "captions": self.settings.captions_hotkey,
         }
         candidates.pop(excluding, None)
         wanted = QKeySequence(sequence)

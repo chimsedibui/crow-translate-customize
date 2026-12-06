@@ -62,6 +62,8 @@ class AppSettings:
     clipboard_hotkey: str = "ctrl+alt+t"
     quick_translate_hotkey: str = "ctrl+alt+q"
     screenshot_hotkey: str = "ctrl+alt+r"
+    # Starts and stops live captions from any window; edit settings.toml to change it.
+    captions_hotkey: str = "ctrl+alt+c"
     ocr_language: str = "auto"
     # Which reader the OCR flows use: "openai" for api.openai.com, "azure-openai" for a
     # vision deployment on the user's own Azure resource.
@@ -73,6 +75,14 @@ class AppSettings:
     theme: str = "system"
     # The Refine tab's tone preset; see core.refine_models.REFINE_TONES.
     refine_tone: str = "friendly"
+    # The Captions tab: what to listen to ("loopback" = PC sound, "mic"), the spoken
+    # language/accent sent to Google, and whether a translated line shows under each caption.
+    captions_source: str = "loopback"
+    # Who turns speech into text: "google" (cloud) or "whisper" (this PC's NVIDIA GPU).
+    captions_engine: str = "google"
+    captions_language: str = "en-US"
+    captions_show_translation: bool = True
+    captions_target: str = "vi"
     # Read-aloud voice quality; see providers.google_tts.VOICE_TYPES. Chirp HD is the
     # one that sounds like a person, which is the whole point of reading aloud.
     tts_voice: str = "chirp-hd"
@@ -140,6 +150,12 @@ class SettingsStore:
             clipboard_hotkey=str(data.get("clipboard_hotkey", "ctrl+alt+t")),
             quick_translate_hotkey=str(data.get("quick_translate_hotkey", "ctrl+alt+q")),
             screenshot_hotkey=str(data.get("screenshot_hotkey", "ctrl+alt+r")),
+            captions_hotkey=str(data.get("captions_hotkey", "ctrl+alt+c")),
+            captions_source=str(data.get("captions_source", "loopback")),
+            captions_engine=str(data.get("captions_engine", "google")),
+            captions_language=str(data.get("captions_language", "en-US")),
+            captions_show_translation=bool(data.get("captions_show_translation", True)),
+            captions_target=str(data.get("captions_target", "vi")),
             ocr_language=str(data.get("ocr_language", "auto")),
             ocr_engine=str(data.get("ocr_engine", "openai")),
             preferred_provider=str(data.get("preferred_provider", "")),

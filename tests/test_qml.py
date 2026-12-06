@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, Property, Signal, QUrl, QMetaObject
+from PySide6.QtCore import QObject, Property, Q_ARG, Signal, QUrl, QMetaObject
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -11,12 +11,13 @@ from PySide6.QtTest import QTest
 from py_crow_tool.config import AppSettings, SettingsStore
 from py_crow_tool.providers.manager import ProviderManager
 from py_crow_tool.services.async_runner import AsyncLoopRunner
+from py_crow_tool.services.captions import CaptionService
 from py_crow_tool.services.history import HistoryStore
 from py_crow_tool.services.refine import RefineService
 from py_crow_tool.services.refine_history import RefineHistoryStore
 from py_crow_tool.services.tts import TtsService
 from py_crow_tool.services.updater import UpdateService
-from py_crow_tool.viewmodels import RefineViewModel, TranslationViewModel, SettingsViewModel
+from py_crow_tool.viewmodels import CaptionsViewModel, RefineViewModel, TranslationViewModel, SettingsViewModel
 
 
 class DesktopStub(QObject):
@@ -38,6 +39,7 @@ def ui(qapp, tmp_path):
         RefineService(settings, refiners=[]), settings, store, runner,
         history=RefineHistoryStore(tmp_path / "refine_history.json"),
     )
+    captions_model = CaptionsViewModel(CaptionService(settings), ProviderManager([]), settings, store, runner)
     service = DesktopStub()
     # The real service: it only reaches the network or the audio device when asked to
     # speak, and the QML depends on its signal signatures, which a stub could get wrong.
@@ -47,7 +49,7 @@ def ui(qapp, tmp_path):
     engine = QQmlApplicationEngine()
     warnings = []
     engine.warnings.connect(lambda errors: warnings.extend(error.toString() for error in errors))
-    for name, obj in [("translationModel", model), ("quickTranslateModel", model), ("settingsModel", settings_model), ("ttsService", tts), ("ocrService", service), ("refineModel", refine_model), ("updateService", updater)]:
+    for name, obj in [("translationModel", model), ("quickTranslateModel", model), ("settingsModel", settings_model), ("ttsService", tts), ("ocrService", service), ("refineModel", refine_model), ("captionsModel", captions_model), ("updateService", updater)]:
         engine.rootContext().setContextProperty(name, obj)
     qml_dir = Path(__file__).parents[1] / "src/py_crow_tool/qml"
     engine.load(QUrl.fromLocalFile(str(qml_dir / "Main.qml")))
@@ -134,6 +136,72 @@ def test_hotkey_rejects_typing_and_conflicts_then_saves(ui, qapp):
     assert settings.quickTranslateHotkey == "F8"
     assert settings.store.load().quick_translate_hotkey == "F8"
     assert not ui[5]
+
+
+def _captions(engine):
+    return engine.rootContext().contextProperty("captionsModel")
+
+
+def test_captions_tab_shows_live_and_finished_lines(ui, qapp):
+    from py_crow_tool.core.captions import CaptionEvent
+
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    captions = _captions(engine)
+    captions._settings.captions_show_translation = False
+    tabs = window.findChild(QObject, "modeTabs")
+    assert window.findChild(QObject, "captionsTab") is not None
+    tabs.setProperty("currentIndex", 2)
+    qapp.processEvents()
+    # Play the worker thread's part: a running session and the events it would report.
+    captions._session += 1
+    captions._set_running(True)
+    captions._event.emit(CaptionEvent("partial", "can you hear", "me"), captions._session)
+    qapp.processEvents()
+    assert window.findChild(QObject, "liveLines").property("count") == 1
+    assert window.findChild(QObject, "doneLines").property("count") == 0
+    captions._event.emit(CaptionEvent("final", "Can you hear me?"), captions._session)
+    qapp.processEvents()
+    assert window.findChild(QObject, "liveLines").property("count") == 0
+    assert window.findChild(QObject, "doneLines").property("count") == 1
+    assert window.findChild(QObject, "captionsButton").property("text") == "Stop"
+    captions._set_running(False)
+    assert not warnings
+
+
+def test_starting_captions_brings_up_the_captions_tab(ui, qapp):
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    tabs = window.findChild(QObject, "modeTabs")
+    assert tabs.property("currentIndex") == 0
+    _captions(engine)._set_running(True)
+    qapp.processEvents()
+    assert tabs.property("currentIndex") == 2
+    _captions(engine)._set_running(False)
+    assert not warnings
+
+
+def test_closing_the_window_ends_captions(ui, qapp):
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    captions = _captions(engine)
+    captions._session += 1
+    captions._set_running(True)
+    qapp.processEvents()
+    window.setProperty("visible", False)
+    qapp.processEvents()
+    assert not captions.running
+    window.setProperty("visible", True)
+    assert not warnings
+
+
+def test_start_button_needs_a_key_and_pin_keeps_the_window_on_top(ui, qapp):
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    button = window.findChild(QObject, "captionsButton")
+    assert button.property("enabled") is False  # no Google key in these settings
+    assert not window.property("flags") & Qt.WindowStaysOnTopHint
+    QMetaObject.invokeMethod(window, "setPinned", Qt.DirectConnection, Q_ARG("QVariant", True))
+    qapp.processEvents()
+    assert window.property("pinned") is True
+    assert window.property("flags") & Qt.WindowStaysOnTopHint
+    assert not warnings
 
 
 def test_ocr_error_and_popup_load(ui, qapp):
@@ -414,3 +482,34 @@ def test_popup_names_the_stage_it_is_waiting_on(ui, qapp):
     qapp.processEvents()
     assert popup.property("stageText") == ""
     assert not warnings
+
+
+def _item_named(window, name):
+    """Repeater delegates are not QObject children of the window, so walk the item tree."""
+    stack = [window.property("contentItem")]
+    while stack:
+        item = stack.pop()
+        if item.objectName() == name:
+            return item
+        stack.extend(item.childItems())
+    return None
+
+
+def test_engine_chips_and_download_card_follow_the_chosen_engine(ui, qapp):
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    captions = _captions(engine)
+    window.findChild(QObject, "modeTabs").setProperty("currentIndex", 2)
+    qapp.processEvents()
+    card = _item_named(window, "localCard")
+    assert card is not None and card.property("visible") is False  # Google is the default
+    assert _item_named(window, "engine_google").property("selected") is True
+    captions.engine = "whisper"
+    qapp.processEvents()
+    assert _item_named(window, "engine_whisper").property("selected") is True
+    assert card.property("visible") is True
+    message = _item_named(window, "localMessage").property("text")
+    assert message  # whichever state this PC is in, the card says something
+    # Without the download (or an NVIDIA card) the Start button stays off, whatever the Google key says.
+    assert window.findChild(QObject, "captionsButton").property("enabled") == captions.canStart
+    assert not warnings
+    captions.engine = "google"

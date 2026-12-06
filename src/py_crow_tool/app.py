@@ -13,10 +13,11 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from py_crow_tool.bootstrap import build_services
 from py_crow_tool.services import AsyncLoopRunner, DesktopServices, HistoryStore, OcrService, RefineService, SingleInstance, TtsService
 from py_crow_tool.services.backdrop import BackdropController, BackdropImageProvider
+from py_crow_tool.services.captions import CaptionService
 from py_crow_tool.services.desktop import START_MINIMIZED_FLAG
 from py_crow_tool.services.capture import CaptureController, ScreenshotImageProvider
 from py_crow_tool.services.updater import UpdateService, remove_old_downloads
-from py_crow_tool.viewmodels import RefineViewModel, SettingsViewModel, TranslationViewModel, apply_theme
+from py_crow_tool.viewmodels import CaptionsViewModel, RefineViewModel, SettingsViewModel, TranslationViewModel, apply_theme
 
 
 # The app renders 21 languages across six writing systems, so the fallback order is
@@ -76,7 +77,36 @@ class _ShortcutDispatcher(QObject):
         self._callback(action)
 
 
+CAPTIONS_SELFTEST_FLAG = "--captions-selftest"
+
+
+def _run_captions_selftest(path: str) -> int:
+    """Check that a frozen build can load the local-captions packages; JSON goes to ``path``.
+
+    The window-less exe has no console, so a file is the only way to read the answer. Used by
+    the build checklist, never by users.
+    """
+    import json
+    import traceback
+
+    try:
+        from py_crow_tool.services.captions_whisper import selftest
+
+        result = {"ok": True, **selftest()}
+        code = 0
+    except Exception:  # noqa: BLE001 - the whole point is to report what failed
+        result = {"ok": False, "error": traceback.format_exc()}
+        code = 1
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(result, handle, indent=2)
+    return code
+
+
 def main() -> int:
+    if CAPTIONS_SELFTEST_FLAG in sys.argv[1:]:
+        position = sys.argv.index(CAPTIONS_SELFTEST_FLAG)
+        if position + 1 < len(sys.argv):
+            return _run_captions_selftest(sys.argv[position + 1])
     # FluentWinUI3 is Qt's WinUI 3 style, so the controls we do not draw ourselves
     # -- combo box popups, check boxes, the switch, the spin box, scroll bars --
     # match Windows 11 instead of falling back to Qt's generic Basic look. Our own
@@ -108,6 +138,8 @@ def main() -> int:
     ocr = OcrService(settings, loop_runner)
     refine_service = RefineService(settings)
     refine_vm = RefineViewModel(refine_service, settings, store, loop_runner)
+    captions_service = CaptionService(settings)
+    captions_vm = CaptionsViewModel(captions_service, manager, settings, store, loop_runner)
     desktop = DesktopServices()
 
     reduce_motion = _system_reduce_motion()
@@ -123,6 +155,7 @@ def main() -> int:
     context.setContextProperty("ttsService", tts)
     context.setContextProperty("ocrService", ocr)
     context.setContextProperty("refineModel", refine_vm)
+    context.setContextProperty("captionsModel", captions_vm)
     context.setContextProperty("updateService", updater)
     context.setContextProperty("systemReduceMotion", reduce_motion)
 
@@ -242,7 +275,8 @@ def main() -> int:
     clipboard_hotkey_ok = desktop.register_shortcut(settings.clipboard_hotkey, "translate-clipboard")
     quick_hotkey_ok = desktop.register_shortcut(settings.quick_translate_hotkey, "quick-translate")
     screenshot_hotkey_ok = desktop.register_shortcut(settings.screenshot_hotkey, "capture-screenshot")
-    if not (clipboard_hotkey_ok and quick_hotkey_ok and screenshot_hotkey_ok):
+    captions_hotkey_ok = desktop.register_shortcut(settings.captions_hotkey, "toggle-captions")
+    if not (clipboard_hotkey_ok and quick_hotkey_ok and screenshot_hotkey_ok and captions_hotkey_ok):
         tray.showMessage(
             "PyCrow Tool",
             "A global hotkey could not be registered. It may already be used by another app. "
@@ -254,7 +288,8 @@ def main() -> int:
 
     active_shortcuts = ((settings.clipboard_hotkey, "translate-clipboard"),
                         (settings.quick_translate_hotkey, "quick-translate"),
-                        (settings.screenshot_hotkey, "capture-screenshot"))
+                        (settings.screenshot_hotkey, "capture-screenshot"),
+                        (settings.captions_hotkey, "toggle-captions"))
 
     def _recording_changed() -> None:
         if settings_vm.recordingHotkey:
@@ -274,15 +309,22 @@ def main() -> int:
             _quick_translate_selection(app, desktop, quick_vm, quick_popup, tray)
         elif action == "capture-screenshot":
             _capture_screenshot(desktop, capture_controller, tray)
+        elif action == "toggle-captions":
+            captions_vm.toggle()
+            if captions_vm.running or captions_vm.error:  # the page is the only place captions show
+                window.show()
+                window.raise_()
 
     shortcut_dispatcher = _ShortcutDispatcher(_on_shortcut, app)
     desktop.shortcutTriggered.connect(shortcut_dispatcher.dispatch, Qt.ConnectionType.QueuedConnection)
     settings_vm.saved.connect(lambda: desktop.set_startup_enabled(settings.start_with_system))
     settings_vm.saved.connect(ocr.apply_settings)
     settings_vm.saved.connect(refine_vm.applySettings)
+    settings_vm.saved.connect(captions_vm.applySettings)
     settings_vm.saved.connect(lambda: setattr(quick_vm, "targetLanguage", settings.quick_translate_target))
 
     def _shutdown() -> None:
+        captions_vm.shutdown()
         tts.stop()
         try:
             loop_runner.run_sync(manager.close(), timeout=3)
