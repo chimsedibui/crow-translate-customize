@@ -15,7 +15,8 @@ ColumnLayout {
     // call instead of behind it.
     property bool pinned: false
     signal pinToggled(bool pinned)
-    property real textScale: 1.0
+    // Chosen from the size picker in the bottom row and remembered between sessions.
+    readonly property real textScale: captionsModel.textScale
 
     component Caption: Label { color: Theme.muted; font.pixelSize: Theme.sizeCaption; font.weight: Theme.weightMedium }
 
@@ -206,19 +207,33 @@ ColumnLayout {
         }
 
         ScrollView {
-            id: scroll
+            id: scroll; objectName: "captionsScroll"
             anchors.fill: parent; anchors.margins: 20
             clip: true
             visible: captionsModel.hasLines
             contentWidth: availableWidth
-            // Stick to the bottom while the user is at the bottom; scrolling up to re-read
-            // pauses the following until they come back down.
+            // Stick to the bottom until the USER scrolls up to re-read; coming back down (or
+            // pressing "Jump to latest") resumes. Only the user's own scrolling may change this:
+            // the text growing or being rewritten moves the content, not contentY, so it can never
+            // be mistaken for the user leaving the bottom (which is what used to stop the follow
+            // whenever a rewrite wrapped the newest line onto another row).
             property bool following: true
-            ScrollBar.vertical.onPositionChanged: following = ScrollBar.vertical.position + ScrollBar.vertical.size >= 0.985
-            function followIfNeeded() {
-                if (following) Qt.callLater(() => { scroll.ScrollBar.vertical.position = 1.0 - scroll.ScrollBar.vertical.size })
+            property bool placing: false  // true while this code, not the user, moves the view
+            readonly property var flick: scroll.contentItem
+            function bottomGap() { return flick.contentHeight - flick.height - flick.contentY }
+            function scrollToEnd() {
+                placing = true
+                flick.contentY = Math.max(0, flick.contentHeight - flick.height)
+                placing = false
             }
-            Connections { target: captionsModel; function onLinesChanged() { scroll.followIfNeeded() } }
+            function followIfNeeded() { if (following) scrollToEnd() }
+            Connections {
+                target: scroll.flick
+                function onContentYChanged() { if (!scroll.placing) scroll.following = scroll.bottomGap() < 24 }
+                // Layout settles after the event that changed the text, so follow the height itself.
+                function onContentHeightChanged() { scroll.followIfNeeded() }
+            }
+            Connections { target: captionsModel; function onLinesChanged() { Qt.callLater(scroll.followIfNeeded) } }
 
             ColumnLayout {
                 id: lines
@@ -241,7 +256,7 @@ ColumnLayout {
             visible: captionsModel.hasLines && !scroll.following
             anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 16
             text: "Jump to latest"; primary: true
-            onClicked: { scroll.following = true; scroll.followIfNeeded() }
+            onClicked: { scroll.following = true; scroll.scrollToEnd() }
         }
     }
 
@@ -279,8 +294,24 @@ ColumnLayout {
             icon.color: page.pinned ? Theme.accent : Theme.muted
             onClicked: page.pinToggled(!page.pinned)
         }
-        ActionButton { text: "A−"; ToolTip.text: "Smaller text"; enabled: page.textScale > 0.8; onClicked: page.textScale = Math.max(0.8, page.textScale - 0.15) }
-        ActionButton { text: "A+"; ToolTip.text: "Larger text"; enabled: page.textScale < 1.9; onClicked: page.textScale = Math.min(1.9, page.textScale + 0.15) }
+        ComboBox {
+            id: sizePicker; objectName: "captionsTextSize"
+            implicitHeight: Theme.controlHeight
+            implicitWidth: 150
+            font.pixelSize: Theme.sizeBody
+            background: Surface {
+                radius: Theme.radiusSmall
+                border.color: sizePicker.activeFocus ? Theme.focusRing : Theme.hairline
+                level: sizePicker.activeFocus ? 1 : 0
+            }
+            model: captionsModel.textSizes
+            textRole: "name"; valueRole: "code"
+            displayText: "Text: " + currentText
+            currentIndex: Math.max(0, captionsModel.textSizes.findIndex(item => item.code === captionsModel.textSize))
+            onActivated: captionsModel.textSize = currentValue
+            Accessible.name: "Caption text size"
+            ToolTip.text: "Caption text size"; ToolTip.visible: hovered && !popup.visible; ToolTip.delay: 600
+        }
         ActionButton { symbol: "copy"; ToolTip.text: "Copy transcript"; enabled: captionsModel.hasLines; onClicked: captionsModel.copyTranscript() }
         ActionButton { symbol: "close"; ToolTip.text: "Clear captions"; enabled: captionsModel.hasLines; onClicked: captionsModel.clear() }
         Caption { text: "Ctrl + Enter"; font.family: Theme.monoFamily; Layout.leftMargin: 8; Layout.rightMargin: 8 }

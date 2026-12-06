@@ -82,6 +82,8 @@ class AppSettings:
     captions_engine: str = "google"
     captions_language: str = "en-US"
     captions_show_translation: bool = True
+    # How large the caption text is; see services.captions.TEXT_SIZES.
+    captions_text_size: str = "medium"
     captions_target: str = "vi"
     # Read-aloud voice quality; see providers.google_tts.VOICE_TYPES. Chirp HD is the
     # one that sounds like a person, which is the whole point of reading aloud.
@@ -155,6 +157,7 @@ class SettingsStore:
             captions_engine=str(data.get("captions_engine", "google")),
             captions_language=str(data.get("captions_language", "en-US")),
             captions_show_translation=bool(data.get("captions_show_translation", True)),
+            captions_text_size=str(data.get("captions_text_size", "medium")),
             captions_target=str(data.get("captions_target", "vi")),
             ocr_language=str(data.get("ocr_language", "auto")),
             ocr_engine=str(data.get("ocr_engine", "openai")),

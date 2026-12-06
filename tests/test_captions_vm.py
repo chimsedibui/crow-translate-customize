@@ -519,3 +519,30 @@ def test_a_locked_download_reports_why_it_could_not_be_removed(qapp, tmp_path):
         assert vm.downloadError == "A file is still in use." and vm.localState == "ready"
     finally:
         finish(runner)
+
+
+def test_text_size_defaults_to_medium_is_saved_and_rejects_unknown_values(qapp, tmp_path):
+    vm, service, translator, settings, runner = make(qapp, tmp_path)
+    try:
+        assert vm.textSize == "medium" and 0.8 < vm.textScale < 0.9
+        names = [item["name"] for item in vm.textSizes]
+        assert names == ["Tiny", "Small", "Medium", "Large", "Extra large", "Huge"]
+        vm.textSize = "huge"
+        assert settings.captions_text_size == "huge" and vm.textScale > 1.5
+        vm.textSize = "enormous"
+        assert vm.textSize == "huge"
+        sizes = []
+        for code in ("tiny", "small", "medium", "large", "xlarge", "huge"):
+            vm.textSize = code
+            sizes.append(vm.textScale)
+        assert sizes == sorted(sizes) and len(set(sizes)) == 6  # each step is larger than the one before
+    finally:
+        finish(runner)
+
+
+def test_an_unknown_saved_text_size_falls_back_to_medium(qapp, tmp_path):
+    vm, service, translator, settings, runner = make(qapp, tmp_path, settings=AppSettings(captions_text_size="gigantic"))
+    try:
+        assert vm.textSize == "medium"
+    finally:
+        finish(runner)

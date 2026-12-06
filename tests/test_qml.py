@@ -513,3 +513,109 @@ def test_engine_chips_and_download_card_follow_the_chosen_engine(ui, qapp):
     assert window.findChild(QObject, "captionsButton").property("enabled") == captions.canStart
     assert not warnings
     captions.engine = "google"
+
+
+def _bottom_gap(scroll):
+    flick = scroll.property("contentItem")
+    return flick.property("contentHeight") - flick.property("height") - flick.property("contentY")
+
+
+def test_captions_keep_following_while_the_live_line_is_rewritten(ui, qapp):
+    """A rewrite that makes the newest line wrap onto another row must not stop the auto-scroll."""
+    from py_crow_tool.core.captions import CaptionEvent
+
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    captions = _captions(engine)
+    captions._settings.captions_show_translation = False
+    window.setProperty("width", 720)
+    window.setProperty("height", 540)
+    window.findChild(QObject, "modeTabs").setProperty("currentIndex", 2)
+    qapp.processEvents()
+    captions._session += 1
+    captions._set_running(True)
+    for n in range(40):
+        captions._event.emit(CaptionEvent("final", f"This is finished sentence number {n} of the call."), captions._session)
+    qapp.processEvents()
+    qapp.processEvents()
+    scroll = _item_named(window, "captionsScroll")
+    assert _bottom_gap(scroll) < 4, "content should start scrolled to the newest line"
+    words = "so what I am trying to say is that the rewrite of this sentence keeps growing and growing".split()
+    for count in range(2, len(words) + 1):  # the live line grows, wrapping onto more rows
+        captions._event.emit(CaptionEvent("partial", " ".join(words[: count - 1]), words[count - 1]), captions._session)
+        qapp.processEvents()
+        qapp.processEvents()
+        assert _bottom_gap(scroll) < 4, f"stopped following at {count} words"
+    # A rewrite that shortens it again, as Whisper does when it changes its mind.
+    captions._event.emit(CaptionEvent("partial", "so what", "I mean"), captions._session)
+    qapp.processEvents()
+    qapp.processEvents()
+    assert _bottom_gap(scroll) < 4
+    assert scroll.property("following") is True
+    captions._set_running(False)
+
+
+def test_scrolling_up_pauses_the_follow_and_returning_to_the_bottom_resumes_it(ui, qapp):
+    from py_crow_tool.core.captions import CaptionEvent
+
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    captions = _captions(engine)
+    captions._settings.captions_show_translation = False
+    window.setProperty("width", 720)
+    window.setProperty("height", 540)
+    window.findChild(QObject, "modeTabs").setProperty("currentIndex", 2)
+    qapp.processEvents()
+    captions._session += 1
+    captions._set_running(True)
+    for n in range(40):
+        captions._event.emit(CaptionEvent("final", f"This is finished sentence number {n} of the call."), captions._session)
+    qapp.processEvents()
+    qapp.processEvents()
+    scroll = _item_named(window, "captionsScroll")
+    flick = scroll.property("contentItem")
+    flick.setProperty("contentY", 200.0)  # the user scrolls up to re-read
+    qapp.processEvents()
+    assert scroll.property("following") is False
+    for n in range(5):
+        captions._event.emit(CaptionEvent("final", f"Another sentence {n} arrives while reading."), captions._session)
+        qapp.processEvents()
+        qapp.processEvents()
+    assert flick.property("contentY") == 200.0  # not yanked away from what they are reading
+    flick.setProperty("contentY", flick.property("contentHeight") - flick.property("height"))  # back to the bottom
+    qapp.processEvents()
+    assert scroll.property("following") is True
+    captions._event.emit(CaptionEvent("final", "And this one is followed again."), captions._session)
+    qapp.processEvents()
+    qapp.processEvents()
+    assert _bottom_gap(scroll) < 4
+    captions._set_running(False)
+
+
+def test_text_size_picker_changes_the_caption_text_size(ui, qapp):
+    from py_crow_tool.core.captions import CaptionEvent
+
+    window, model, settings, service, engine, warnings, qml_dir = ui
+    captions = _captions(engine)
+    captions._settings.captions_show_translation = False
+    window.findChild(QObject, "modeTabs").setProperty("currentIndex", 2)
+    qapp.processEvents()
+    captions._session += 1
+    captions._set_running(True)
+    captions._event.emit(CaptionEvent("final", "Hello there."), captions._session)
+    qapp.processEvents()
+    picker = window.findChild(QObject, "captionsTextSize")
+    assert picker is not None and picker.property("currentText") == "Medium"
+    line = _item_named(window, "doneLines").parent().childItems()[0]
+    def label_size():
+        label = [c for c in line.childItems() if c.metaObject().className().startswith("QQuickLabel") or c.property("text")][0]
+        return label.property("font").pixelSize()
+    medium = label_size()
+    captions.textSize = "huge"
+    qapp.processEvents()
+    assert picker.property("currentText") == "Huge"
+    assert label_size() > medium
+    captions.textSize = "tiny"
+    qapp.processEvents()
+    assert label_size() < medium
+    assert not warnings
+    captions._set_running(False)
+    captions.textSize = "medium"

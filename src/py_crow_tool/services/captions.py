@@ -33,6 +33,16 @@ STREAM_LIMIT_S = 270  # Google's limit per stream is ~305 s; reopen well before 
 SEND_MS = 100  # Google recommends about 100 ms per audio frame
 
 SOURCES = (("loopback", "PC sound"), ("mic", "Microphone"))
+# (code, label, scale of the page's base caption size). "large" is what the tab used to show;
+# "medium", the default, is a step smaller because most people read captions beside a call.
+TEXT_SIZES = (
+    ("tiny", "Tiny", 0.6),
+    ("small", "Small", 0.72),
+    ("medium", "Medium", 0.85),
+    ("large", "Large", 1.0),
+    ("xlarge", "Extra large", 1.3),
+    ("huge", "Huge", 1.7),
+)
 ENGINES = (("google", "Google (cloud)"), ("whisper", "This PC (NVIDIA GPU)"))
 LANGUAGES = (("en-US", "English (US)"), ("en-GB", "English (UK)"), ("en-AU", "English (Australia)"), ("en-IN", "English (India)"))
 

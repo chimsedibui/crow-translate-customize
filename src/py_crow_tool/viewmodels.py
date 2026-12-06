@@ -20,6 +20,7 @@ from py_crow_tool.services.async_runner import AsyncLoopRunner
 from py_crow_tool.services.captions import LANGUAGES as CAPTION_LANGUAGES
 from py_crow_tool.services.captions import ENGINES as CAPTION_ENGINES
 from py_crow_tool.services.captions import SOURCES as CAPTION_SOURCES
+from py_crow_tool.services.captions import TEXT_SIZES as CAPTION_TEXT_SIZES
 from py_crow_tool.services.whisper_runtime import DownloadCancelled, RuntimeDownloadError
 from py_crow_tool.services.history import HistoryStore
 from py_crow_tool.services.refine import RefineService
@@ -812,6 +813,26 @@ class CaptionsViewModel(QObject):
                 self._restart_if_running()
             else:
                 self._set_status(self._idle_status())
+
+    @Property("QVariantList", constant=True)
+    def textSizes(self):
+        return [{"code": code, "name": name} for code, name, _ in CAPTION_TEXT_SIZES]
+
+    @Property(str, notify=settingsChanged)
+    def textSize(self):
+        known = {code for code, _, _ in CAPTION_TEXT_SIZES}
+        return self._settings.captions_text_size if self._settings.captions_text_size in known else "medium"
+
+    @textSize.setter
+    def textSize(self, value):
+        if value in {code for code, _, _ in CAPTION_TEXT_SIZES} and value != self._settings.captions_text_size:
+            self._settings.captions_text_size = value
+            self._save_settings()
+            self.settingsChanged.emit()
+
+    @Property(float, notify=settingsChanged)
+    def textScale(self):
+        return {code: scale for code, _, scale in CAPTION_TEXT_SIZES}[self.textSize]
 
     @Property(str, notify=settingsChanged)
     def language(self): return self._settings.captions_language
